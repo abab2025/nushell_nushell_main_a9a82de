@@ -1,99 +1,70 @@
-use crate::completions::{matches, Completer, CompletionOptions};
+use crate::completions::{
+    Completer, CompletionOptions,
+    completion_common::{AdjustView, adjust_if_intermediate, complete_item},
+};
 use nu_protocol::{
-    engine::{EngineState, StateWorkingSet},
-    levenshtein_distance, Span,
+    Span,
+    engine::{EngineState, Stack, StateWorkingSet},
 };
 use reedline::Suggestion;
-use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
-use super::{partial_from, prepend_base_dir, SortBy};
+use super::{SemanticSuggestion, SuggestionKind, completion_common::FileSuggestion};
 
-const SEP: char = std::path::MAIN_SEPARATOR;
-
-#[derive(Clone)]
-pub struct DirectoryCompletion {
-    engine_state: Arc<EngineState>,
-}
-
-impl DirectoryCompletion {
-    pub fn new(engine_state: Arc<EngineState>) -> Self {
-        Self { engine_state }
-    }
-}
+pub struct DirectoryCompletion;
 
 impl Completer for DirectoryCompletion {
     fn fetch(
         &mut self,
-        _: &StateWorkingSet,
-        prefix: Vec<u8>,
+        working_set: &StateWorkingSet,
+        stack: &Stack,
+        prefix: impl AsRef<str>,
         span: Span,
         offset: usize,
-        _: usize,
         options: &CompletionOptions,
-    ) -> Vec<Suggestion> {
-        let cwd = self.engine_state.current_work_dir();
-        let partial = String::from_utf8_lossy(&prefix).to_string();
+    ) -> Vec<SemanticSuggestion> {
+        let AdjustView { prefix, span, .. } =
+            adjust_if_intermediate(prefix.as_ref(), working_set, span);
 
         // Filter only the folders
-        let output: Vec<_> = directory_completion(span, &partial, &cwd, options)
-            .into_iter()
-            .map(move |x| Suggestion {
-                value: x.1,
-                description: None,
-                extra: None,
+        #[allow(deprecated)]
+        let items: Vec<_> = directory_completion(
+            span,
+            &prefix,
+            &working_set.permanent_state.current_work_dir(),
+            options,
+            working_set.permanent_state,
+            stack,
+        )
+        .into_iter()
+        .map(move |x| SemanticSuggestion {
+            suggestion: Suggestion {
+                value: x.path,
+                style: x.style,
                 span: reedline::Span {
-                    start: x.0.start - offset,
-                    end: x.0.end - offset,
+                    start: x.span.start - offset,
+                    end: x.span.end - offset,
                 },
-                append_whitespace: false,
-            })
-            .collect();
-
-        output
-    }
-
-    // Sort results prioritizing the non hidden folders
-    fn sort(&self, items: Vec<Suggestion>, prefix: Vec<u8>) -> Vec<Suggestion> {
-        let prefix_str = String::from_utf8_lossy(&prefix).to_string();
-
-        // Sort items
-        let mut sorted_items = items;
-
-        match self.get_sort_by() {
-            SortBy::Ascending => {
-                sorted_items.sort_by(|a, b| {
-                    // Ignore trailing slashes in folder names when sorting
-                    a.value
-                        .trim_end_matches(SEP)
-                        .cmp(b.value.trim_end_matches(SEP))
-                });
-            }
-            SortBy::LevenshteinDistance => {
-                sorted_items.sort_by(|a, b| {
-                    let a_distance = levenshtein_distance(&prefix_str, &a.value);
-                    let b_distance = levenshtein_distance(&prefix_str, &b.value);
-                    a_distance.cmp(&b_distance)
-                });
-            }
-            _ => (),
-        }
+                ..Suggestion::default()
+            },
+            kind: Some(SuggestionKind::Directory),
+        })
+        .collect();
 
         // Separate the results between hidden and non hidden
-        let mut hidden: Vec<Suggestion> = vec![];
-        let mut non_hidden: Vec<Suggestion> = vec![];
+        let mut hidden: Vec<SemanticSuggestion> = vec![];
+        let mut non_hidden: Vec<SemanticSuggestion> = vec![];
 
-        for item in sorted_items.into_iter() {
-            let item_path = Path::new(&item.value);
+        for item in items.into_iter() {
+            let item_path = Path::new(&item.suggestion.value);
 
-            if let Some(value) = item_path.file_name() {
-                if let Some(value) = value.to_str() {
-                    if value.starts_with('.') {
-                        hidden.push(item);
-                    } else {
-                        non_hidden.push(item);
-                    }
+            if let Some(value) = item_path.file_name()
+                && let Some(value) = value.to_str()
+            {
+                if value.starts_with('.') {
+                    hidden.push(item);
+                } else {
+                    non_hidden.push(item);
                 }
             }
         }
@@ -110,61 +81,8 @@ pub fn directory_completion(
     partial: &str,
     cwd: &str,
     options: &CompletionOptions,
-) -> Vec<(nu_protocol::Span, String)> {
-    let original_input = partial;
-
-    let (base_dir_name, partial) = partial_from(partial);
-
-    let base_dir = nu_path::expand_path_with(&base_dir_name, cwd);
-
-    // This check is here as base_dir.read_dir() with base_dir == "" will open the current dir
-    // which we don't want in this case (if we did, base_dir would already be ".")
-    if base_dir == Path::new("") {
-        return Vec::new();
-    }
-
-    if let Ok(result) = base_dir.read_dir() {
-        return result
-            .filter_map(|entry| {
-                entry.ok().and_then(|entry| {
-                    if let Ok(metadata) = fs::metadata(entry.path()) {
-                        if metadata.is_dir() {
-                            let mut file_name = entry.file_name().to_string_lossy().into_owned();
-                            if matches(&partial, &file_name, options) {
-                                let mut path = if prepend_base_dir(original_input, &base_dir_name) {
-                                    format!("{base_dir_name}{file_name}")
-                                } else {
-                                    file_name.to_string()
-                                };
-
-                                if entry.path().is_dir() {
-                                    path.push(SEP);
-                                    file_name.push(SEP);
-                                }
-
-                                // Fix files or folders with quotes or hash
-                                if path.contains('\'')
-                                    || path.contains('"')
-                                    || path.contains(' ')
-                                    || path.contains('#')
-                                {
-                                    path = format!("`{path}`");
-                                }
-
-                                Some((span, path))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
-    }
-
-    Vec::new()
+    engine_state: &EngineState,
+    stack: &Stack,
+) -> Vec<FileSuggestion> {
+    complete_item(true, span, partial, &[cwd], options, engine_state, stack)
 }
