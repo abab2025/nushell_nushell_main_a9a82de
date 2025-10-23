@@ -1,10 +1,14 @@
+use crate::Type;
+use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 
-use serde::{Deserialize, Serialize};
-
-use crate::{DeclId, Type};
-
-/// The syntactic shapes that values must match to be passed into a command. You can think of this as the type-checking that occurs when you call a function.
+/// The syntactic shapes that describe how a sequence should be parsed.
+///
+/// This extends beyond [`Type`] which describes how [`Value`](crate::Value)s are represented.
+/// `SyntaxShape`s can describe the parsing rules for arguments to a command.
+/// e.g. [`SyntaxShape::GlobPattern`]/[`SyntaxShape::Filepath`] serve the completer,
+/// but don't have an associated [`Value`](crate::Value)
+/// There are additional `SyntaxShape`s that only make sense in particular expressions or keywords
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyntaxShape {
     /// Any syntactic form is allowed
@@ -25,9 +29,6 @@ pub enum SyntaxShape {
     /// A closure is allowed, eg `{|| start this thing}`
     Closure(Option<Vec<SyntaxShape>>),
 
-    /// A custom shape with custom completion logic
-    Custom(Box<SyntaxShape>, DeclId),
-
     /// A datetime value, eg `2022-02-02` or `2019-10-12T07:20:50.52+00:00`
     DateTime,
 
@@ -43,6 +44,12 @@ pub enum SyntaxShape {
     /// A general expression, eg `1 + 2` or `foo --bar`
     Expression,
 
+    /// A (typically) string argument that follows external command argument parsing rules.
+    ///
+    /// Filepaths are expanded if unquoted, globs are allowed, and quotes embedded within unknown
+    /// args are unquoted.
+    ExternalArgument,
+
     /// A filepath is allowed
     Filepath,
 
@@ -52,7 +59,9 @@ pub enum SyntaxShape {
     /// A floating point value, eg `1.0`
     Float,
 
-    /// A dotted path to navigate the table (including variable)
+    /// A dotted path including the variable to access items
+    ///
+    /// Fully qualified
     FullCellPath,
 
     /// A glob pattern is allowed, eg `foo*`
@@ -75,9 +84,6 @@ pub enum SyntaxShape {
 
     /// A block of matches, used by `match`
     MatchBlock,
-
-    /// A match pattern, eg `{a: $foo}`
-    MatchPattern,
 
     /// Nothing
     Nothing,
@@ -110,14 +116,21 @@ pub enum SyntaxShape {
     /// A table is allowed, eg `[[first, second]; [1, 2]]`
     Table(Vec<(String, SyntaxShape)>),
 
-    /// A variable name, eg `$foo`
-    Variable,
-
     /// A variable with optional type, `x` or `x: int`
     VarWithOptType,
 }
 
 impl SyntaxShape {
+    /// If possible provide the associated concrete [`Type`]
+    ///
+    /// Note: Some [`SyntaxShape`]s don't have a corresponding [`Value`](crate::Value)
+    /// Here we currently return [`Type::Any`]
+    ///
+    /// ```rust
+    /// use nu_protocol::{SyntaxShape, Type};
+    /// let non_value = SyntaxShape::ImportPattern;
+    /// assert_eq!(non_value.to_type(), Type::Any);
+    /// ```
     pub fn to_type(&self) -> Type {
         let mk_ty = |tys: &[(String, SyntaxShape)]| {
             tys.iter()
@@ -131,16 +144,16 @@ impl SyntaxShape {
             SyntaxShape::Closure(_) => Type::Closure,
             SyntaxShape::Binary => Type::Binary,
             SyntaxShape::CellPath => Type::Any,
-            SyntaxShape::Custom(custom, _) => custom.to_type(),
             SyntaxShape::DateTime => Type::Date,
             SyntaxShape::Duration => Type::Duration,
             SyntaxShape::Expression => Type::Any,
+            SyntaxShape::ExternalArgument => Type::Any,
             SyntaxShape::Filepath => Type::String,
             SyntaxShape::Directory => Type::String,
             SyntaxShape::Float => Type::Float,
             SyntaxShape::Filesize => Type::Filesize,
             SyntaxShape::FullCellPath => Type::Any,
-            SyntaxShape::GlobPattern => Type::String,
+            SyntaxShape::GlobPattern => Type::Glob,
             SyntaxShape::Error => Type::Error,
             SyntaxShape::ImportPattern => Type::Any,
             SyntaxShape::Int => Type::Int,
@@ -150,7 +163,6 @@ impl SyntaxShape {
             }
             SyntaxShape::Keyword(_, expr) => expr.to_type(),
             SyntaxShape::MatchBlock => Type::Any,
-            SyntaxShape::MatchPattern => Type::Any,
             SyntaxShape::MathExpression => Type::Any,
             SyntaxShape::Nothing => Type::Nothing,
             SyntaxShape::Number => Type::Number,
@@ -160,11 +172,10 @@ impl SyntaxShape {
             SyntaxShape::Record(entries) => Type::Record(mk_ty(entries)),
             SyntaxShape::RowCondition => Type::Bool,
             SyntaxShape::Boolean => Type::Bool,
-            SyntaxShape::Signature => Type::Signature,
+            SyntaxShape::Signature => Type::Any,
             SyntaxShape::String => Type::String,
             SyntaxShape::Table(columns) => Type::Table(mk_ty(columns)),
             SyntaxShape::VarWithOptType => Type::Any,
-            SyntaxShape::Variable => Type::Any,
         }
     }
 }
@@ -224,21 +235,28 @@ impl Display for SyntaxShape {
             SyntaxShape::Duration => write!(f, "duration"),
             SyntaxShape::DateTime => write!(f, "datetime"),
             SyntaxShape::Operator => write!(f, "operator"),
-            SyntaxShape::RowCondition => write!(f, "condition"),
+            SyntaxShape::RowCondition => write!(
+                f,
+                "oneof<condition, {}>",
+                SyntaxShape::Closure(Some(vec![SyntaxShape::Any]))
+            ),
             SyntaxShape::MathExpression => write!(f, "variable"),
-            SyntaxShape::Variable => write!(f, "var"),
             SyntaxShape::VarWithOptType => write!(f, "vardecl"),
             SyntaxShape::Signature => write!(f, "signature"),
-            SyntaxShape::MatchPattern => write!(f, "match-pattern"),
             SyntaxShape::MatchBlock => write!(f, "match-block"),
             SyntaxShape::Expression => write!(f, "expression"),
+            SyntaxShape::ExternalArgument => write!(f, "external-argument"),
             SyntaxShape::Boolean => write!(f, "bool"),
             SyntaxShape::Error => write!(f, "error"),
-            SyntaxShape::Custom(x, _) => write!(f, "custom<{x}>"),
             SyntaxShape::OneOf(list) => {
-                let arg_vec: Vec<_> = list.iter().map(|x| x.to_string()).collect();
-                let arg_string = arg_vec.join(", ");
-                write!(f, "one_of({arg_string})")
+                write!(f, "oneof<")?;
+                if let Some((last, rest)) = list.split_last() {
+                    for ty in rest {
+                        write!(f, "{ty}, ")?;
+                    }
+                    write!(f, "{last}")?;
+                }
+                write!(f, ">")
             }
             SyntaxShape::Nothing => write!(f, "nothing"),
         }
