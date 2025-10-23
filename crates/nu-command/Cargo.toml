@@ -85,7 +85,7 @@ tabled = { version = "0.14.0", features = ["color"], default-features = false }
 terminal_size = "0.2"
 titlecase = "2.0"
 toml = "0.7"
-unicode-segmentation = "1.10"
+unicode-segmentation = "1.12"
 ureq = { version = "2.7", default-features = false, features = ["charset", "gzip", "json", "native-tls"] }
 url = "2.2"
 uu_cp = "0.0.21"
