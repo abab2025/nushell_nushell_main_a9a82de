@@ -1,11 +1,5 @@
-use nu_engine::env_to_strings;
-use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    Category, Example, PipelineData, ShellError, Signature, Type,
-};
-
-use super::utils::{gen_command, get_editor};
+use nu_engine::command_prelude::*;
+use nu_utils::ConfigFileKind;
 
 #[derive(Clone)]
 pub struct ConfigNu;
@@ -18,20 +12,41 @@ impl Command for ConfigNu {
     fn signature(&self) -> Signature {
         Signature::build(self.name())
             .category(Category::Env)
-            .input_output_types(vec![(Type::Nothing, Type::Nothing)])
-        // TODO: Signature narrower than what run actually supports theoretically
+            .input_output_types(vec![(Type::Nothing, Type::Any)])
+            .switch(
+                "default",
+                "Print the internal default `config.nu` file instead.",
+                Some('d'),
+            )
+            .switch(
+                "doc",
+                "Print a commented `config.nu` with documentation instead.",
+                Some('s'),
+            )
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Edit nu configurations."
     }
 
-    fn examples(&self) -> Vec<Example> {
-        vec![Example {
-            description: "allow user to open and update nu config",
-            example: "config nu",
-            result: None,
-        }]
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![
+            Example {
+                description: "open user's config.nu in the default editor",
+                example: "config nu",
+                result: None,
+            },
+            Example {
+                description: "pretty-print a commented `config.nu` that explains common settings",
+                example: "config nu --doc | nu-highlight",
+                result: None,
+            },
+            Example {
+                description: "pretty-print the internal `config.nu` file which is loaded before user's config",
+                example: "config nu --default | nu-highlight",
+                result: None,
+            },
+        ]
     }
 
     fn run(
@@ -39,29 +54,8 @@ impl Command for ConfigNu {
         engine_state: &EngineState,
         stack: &mut Stack,
         call: &Call,
-        input: PipelineData,
+        _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let env_vars_str = env_to_strings(engine_state, stack)?;
-        let nu_config = match engine_state.get_config_path("config-path") {
-            Some(path) => path.clone(),
-            None => {
-                return Err(ShellError::GenericError(
-                    "Could not find $nu.config-path".to_string(),
-                    "Could not find $nu.config-path".to_string(),
-                    None,
-                    None,
-                    Vec::new(),
-                ));
-            }
-        };
-
-        let (item, config_args) = get_editor(engine_state, stack, call.head)?;
-
-        gen_command(call.head, nu_config, item, config_args, env_vars_str).run_with_input(
-            engine_state,
-            stack,
-            input,
-            true,
-        )
+        super::config_::handle_call(ConfigFileKind::Config, engine_state, stack, call)
     }
 }
